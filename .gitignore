@@ -1,0 +1,81 @@
+# =====================================================
+#  u0ship (RT1064 智能车) —— GitHub 上传用 .gitignore
+#  目标：clone 下来只保留「源码 + 库 + 工程文件」，可直接编译
+# =====================================================
+
+# ---------- 1. 编译输出（MDK / IAR） ----------
+demo/DEMO/mdk/Objects/
+demo/DEMO/mdk/Listings/
+demo/DEMO/iar/program/settings/
+demo/DEMO/iar/program/Debug/
+demo/DEMO/iar/program/Release/
+demo/DEMO/iar/program/Exe/
+demo/DEMO/iar/program/Obj/
+demo/DEMO/iar/program/List/
+*.o
+*.obj
+*.axf
+*.elf
+*.hex
+*.bin
+*.map
+*.htm
+*.dep
+*.d
+*.dd
+*.crf
+*.lnp
+*.lst
+*.browse
+*.iex
+*.tra
+*.pbi
+*.pbd
+*.weu
+*.xcl
+
+# MDK 个人界面/窗口布局（带用户名，换机器就失效）
+*.uvguix.*
+*.uvgui.*
+
+# ---------- 2. 构建日志 / 工具日志（含 AI 产物） ----------
+*.log
+build_log.txt
+demo/DEMO/mdk/uv2csolution.log
+
+# ---------- 3. AI 助手 / 编辑器 / IDE ---------------------------------
+# 这条最关键：把 Claude、Cursor、Copilot 等留下的记录全部排除
+.claude/
+.cursor/
+.aider*
+.aider.chat.history.md
+.copilot*
+.github/copilot*
+.vscode/
+.idea/
+*.code-workspace
+*.sublime-*
+
+# ---------- 4. 备份 / 历史副本 ----------
+_bak_*/
+*_bak_*/
+demo/DEMO/user/_bak_orig/
+demo/user_comment_bak_*/
+
+# ---------- 5. 调参、上位机等临时文件（按需保留） ----------
+# 如果想把 VOFA 调参命令一起发出去，把下面两行注释掉
+*.tabviews.json
+*.vofa+.cmds.json
+*.docx
+*.xlsx
+
+# ---------- 6. J-Link / 个人环境配置 ----------
+JLinkSettings.ini
+
+# ---------- 7. 系统垃圾 ----------
+Thumbs.db
+desktop.ini
+.DS_Store
+~$*
+*.tmp
+*.swp
