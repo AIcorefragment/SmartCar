@@ -19,15 +19,29 @@
 #include "state_machine.h"
 #include "justfloat.h"
 #include "vofa.h"
+#include "perf.h"
+#include "snapshot.h"
 
 void Init_All(void);
-void pit_handler(void);
+void judge_and_control(void);
 void tune_param_init(void);
 
-tune_param_t tune;
+tune_param_t tune;                          /* ISR 读的生效副本 */
+tune_param_t tune_shadow;                   /* 主循环写的影子副本 */
+volatile uint8 tune_ready = 0;              /* 1 = 影子已改，待 tick 边界切换 */
 
 // control tick counter
 volatile uint32 g_ctrl_tick = 0;
+volatile uint8  sys_ready = 0;  /* 1 = 所有初始化完成，中断体据此开门 */
+volatile uint32 imu_seq    = 0;  /* 主循环每读一帧新 IMU 就 +1，供 ISR 判断是否积分 */
+
+volatile uint32 ctrl_seq = 0;   /* seqlock 版本号：奇数 = 写入中 */
+ctrl_snap_t ctrl_snap;          /* 控制量快照（ISR 写、主循环读） */
+
+/* 由 tune 表派生的安全降级量（0=未标定 → 回退最保守行为） */
+uint8  judge_use_dist = 0;      /* 1 = 里程窗已标定，可用 */
+uint8  slip_enable    = 0;      /* 1 = 打滑钳位已标定，可用 */
+uint16 v_mode_cnt     = 0xFFFF; /* 有效切换阈值（脉冲/控制周期）；0xFFFF = 永远时间窗 */
 
 int main(){
     uint32 last_tick = 0;
@@ -40,15 +54,24 @@ int main(){
     system_delay_ms(300);
 
     Init_All();
+    perf_init();                        /* 中断插桩：使能 DWT 周期计数 */
 
-    pit_ms_init(PIT_CH,10);
+    sys_ready = 1;                      /* 门：所有初始化完成，中断体才可以执行 */
+    pit_ms_init(PIT_CH, PIT_PERIOD_MS); /* 1ms 采样节拍，中断最后开启 */
 
     while (1){
         vofa_rx_poll();  /* 处理已经收到的字节（中断版：从 fifo 批量取；轮询版：直接从串口读） */
 
         if (g_ctrl_tick != last_tick){
             last_tick = g_ctrl_tick;
-            vofa_tx_poll();  /* 波形上传：11 通道 JustFloat（前 7 路固定，后 4 路为速度环调试量） */
+
+            /* IMU：只在环岛区间读（gyro_active），5ms 一拍，刷新 imu660rb_gyro_z 供状态机角度积分 */
+            if (gyro_active){
+                imu660rb_get_gyro();
+                imu_seq++;  /* 读了一帧新 IMU，序号 +1 供 ISR 判断是否积分 */
+            }
+
+            vofa_tx_poll();  /* 波形上传：11 通道 JustFloat */
         }
     }
 }
@@ -89,13 +112,52 @@ void Init_All(void){
     vofa_init();
 }
 
-void pit_handler(void){
+void judge_and_control(void){
 
+    tune_commit();      /* 参数在 tick 边界整体切换 */
     g_ctrl_tick++;
-    get_data();
+    judge_data();
     state_machine_main();
     set_servo_pwm();
     set_speed_pwm();
+    ctrl_snap_write();  /* 写控制量快照（seqlock），供主循环读 */
+}
+
+/*-------------------------------------------------------------------------------------------------------------------
+ * 控制量快照写入：ISR 在 tick 边界调用，seqlock 保护
+ *-----------------------------------------------------------------------------------------------------------------*/
+void ctrl_snap_write(void)
+{
+    ctrl_seq++;                             /* 奇数：进入写 */
+    ctrl_snap.adc_error      = adc_error;
+    ctrl_snap.adc_0          = (float)adc_0;
+    ctrl_snap.adc_1          = (float)adc_1;
+    ctrl_snap.adc_2          = (float)adc_2;
+    ctrl_snap.adc_3          = (float)adc_3;
+    ctrl_snap.straight_stage = straight_stage;
+    ctrl_snap.curve_stage    = curve_stage;
+    ctrl_snap.lost_line      = lost_line;
+    ctrl_snap.state_flag     = state_flag;
+    ctrl_snap.island_state   = (uint8)island_state;
+    ctrl_snap.cross_state    = (uint8)cross_state;
+    ctrl_snap.slip_flag      = slip_flag;
+    ctrl_snap.speed_fb_L     = speed_fb_L;
+    ctrl_snap.speed_fb_R     = speed_fb_R;
+    ctrl_snap.total_distance = total_distance;
+    ctrl_snap.servo_angle    = servo_angle;
+    ctrl_snap.duty_L         = duty_L;
+    ctrl_snap.duty_R         = duty_R;
+    ctrl_seq++;                             /* 偶数：写完成 */
+}
+
+/*-------------------------------------------------------------------------------------------------------------------
+ * 由 tune 表派生安全降级量：占位宏为 0 时回退最保守行为（一处转换，禁止 0 自然反效果）
+ *-----------------------------------------------------------------------------------------------------------------*/
+static void tune_derive(void)
+{
+    judge_use_dist = (tune.judge_win_cnt > 0.0f) ? 1 : 0;                              /* 0 → 固定时间窗 */
+    slip_enable    = (tune.slip_cnt     > 0.0f) ? 1 : 0;                              /* 0 → 关闭打滑钳位 */
+    v_mode_cnt     = (tune.v_mode_cnt   > 0.0f) ? (uint16)tune.v_mode_cnt : 0xFFFF;    /* 0 → 永远时间窗 */
 }
 
 void tune_param_init(void){
@@ -174,6 +236,7 @@ void tune_param_init(void){
     tune.spd_kd        = TUNE_SPD_KD;
     tune.spd_i_limit   = TUNE_SPD_I_LIMIT;
     tune.spd_lpf_alpha = TUNE_SPD_LPF_ALPHA;
+    tune.spd_loop_min  = TUNE_SPD_LOOP_MIN;
     tune.diff_kp       = TUNE_DIFF_KP;
     tune.diff_limit    = TUNE_DIFF_LIMIT;
 
@@ -259,6 +322,31 @@ void tune_param_init(void){
     tune.db_island   = (float)TUNE_DB_ISLAND;
     tune.db_straight = (float)TUNE_DB_STRAIGHT;
 
+    /* 判据门 / 打滑 / 状态保持 */
+    tune.judge_win_ms  = (float)TUNE_JUDGE_WIN_MS;
+    tune.judge_win_cnt = (float)TUNE_JUDGE_WIN_CNT;
+    tune.judge_bad_max = (float)TUNE_JUDGE_BAD_MAX;
+    tune.v_mode_cnt    = (float)TUNE_V_MODE_CNT;
+    tune.slip_cnt      = (float)TUNE_SLIP_CNT;
+    tune.state_hold_ms = (float)TUNE_STATE_HOLD_MS;
+
+    tune_derive();                          /* 0=未标定 → 安全降级 */
+
+    tune_shadow = tune;                     /* 影子副本初始与生效副本一致 */
+
     (void)i;
 
+}
+
+/*-------------------------------------------------------------------------------------------------------------------
+ * 参数三缓冲提交：tick 边界把影子整体切到生效副本（ISR 里调用，主循环只写影子）
+ *-----------------------------------------------------------------------------------------------------------------*/
+void tune_commit(void)
+{
+    if (tune_ready)
+    {
+        tune = tune_shadow;                 /* 整体切换，ISR 内执行不会被主循环打断 */
+        tune_ready = 0;
+        tune_derive();                      /* 重新派生安全降级量 */
+    }
 }

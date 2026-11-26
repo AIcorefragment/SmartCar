@@ -25,8 +25,16 @@ extern int16    encoder_data_4;     /* 右轮本周期增量（已统一符号�
 extern float    speed_fb_L;         /* 滤波后的左轮速度（脉冲/10ms） */
 extern float    speed_fb_R;         /* 滤波后的右轮速度 */
 extern float    total_distance;     /* 左右平均累计里程（脉冲） */
+extern float    dist_mm;            /* 单向累计里程（反转取绝对值，原始脉冲，TODO 换算 mm） */
+extern uint8    slip_flag;          /* 1 = 本拍判定打滑（打滑段不计入判据） */
+
+/* 由 tune 表派生的安全降级量（main.c tune_derive 计算） */
+extern uint8    judge_use_dist;     /* 1 = 里程窗已标定可用；0 = 固定时间窗 */
+extern uint8    slip_enable;        /* 1 = 打滑钳位已标定可用；0 = 关闭 */
+extern uint16   v_mode_cnt;         /* 有效切换阈值（脉冲/控制周期）；0xFFFF = 永远时间窗 */
 
 void get_data_init(void);           /* 上电/重新发车前清里程与滤波状态 */
-void get_data(void);                /* 10ms 调一次：编码器 + 电感 + 差比和分级 */
+void fast_sample(void);             /* 1ms 调一次：电感连采去极值 + 编码器读清累加 */
+void judge_data(void);              /* 5ms 调一次：差比和 + 分级 + 陀螺，产出判据 */
 
 #endif

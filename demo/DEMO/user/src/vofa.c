@@ -68,7 +68,7 @@
  *     slider：KP2=0.35!                   （VOFA 滑块发送内容填 "KP2=%d!"）
  *
  * 四、想加一个可调参数
- *     在 vofa_items[] 里加一行 { "名字", &tune.某字段 } 就行，名字全大写。
+ *     在 vofa_items[] 里加一行 { "名字", &tune_shadow.某字段 } 就行，名字全大写。
  *     覆盖差比和/直弯道分级与增益/速度档/环岛/十字/Ω弯/停车/堵转/去抖，全部在线可调。
  *===================================================================================================================*/
 
@@ -79,6 +79,7 @@
 #include "speed_control.h"
 #include "state_machine.h"
 #include "justfloat.h"
+#include "snapshot.h"
 #include "vofa.h"
 
 #define VOFA_UART           (DEBUG_UART_INDEX)      /* 无线串口走调试口：UART8 / D16 D17 / 115200 */
@@ -103,166 +104,175 @@ typedef struct
 static const vofa_item_t vofa_items[] =
 {
     /* 差比和 */
-    { "K",        &tune.err_k        },
-    { "GAIN",     &tune.err_gain     },
-    { "OFFS",     &tune.err_offset   },
-    { "ELIM",     &tune.err_limit    },
+    { "K",        &tune_shadow.err_k        },
+    { "GAIN",     &tune_shadow.err_gain     },
+    { "OFFS",     &tune_shadow.err_offset   },
+    { "ELIM",     &tune_shadow.err_limit    },
 
     /* 电感分级边界：直道 S0~S5 / 弯道 C0~C5（各自独立） */
-    { "SE0",      &tune.edge_s[0]    },
-    { "SE1",      &tune.edge_s[1]    },
-    { "SE2",      &tune.edge_s[2]    },
-    { "SE3",      &tune.edge_s[3]    },
-    { "SE4",      &tune.edge_s[4]    },
-    { "SUMMIN",   &tune.sum_min      },
-    { "CE0",      &tune.edge_c[0]    },
-    { "CE1",      &tune.edge_c[1]    },
-    { "CE2",      &tune.edge_c[2]    },
-    { "CE3",      &tune.edge_c[3]    },
-    { "CE4",      &tune.edge_c[4]    },
+    { "SE0",      &tune_shadow.edge_s[0]    },
+    { "SE1",      &tune_shadow.edge_s[1]    },
+    { "SE2",      &tune_shadow.edge_s[2]    },
+    { "SE3",      &tune_shadow.edge_s[3]    },
+    { "SE4",      &tune_shadow.edge_s[4]    },
+    { "SUMMIN",   &tune_shadow.sum_min      },
+    { "CE0",      &tune_shadow.edge_c[0]    },
+    { "CE1",      &tune_shadow.edge_c[1]    },
+    { "CE2",      &tune_shadow.edge_c[2]    },
+    { "CE3",      &tune_shadow.edge_c[3]    },
+    { "CE4",      &tune_shadow.edge_c[4]    },
 
     /* 直道每级 Kp / Kd / Ki */
-    { "KP0",      &tune.stage_kp_s[0] }, { "KD0", &tune.stage_kd_s[0] }, { "KI0", &tune.stage_ki_s[0] },
-    { "KP1",      &tune.stage_kp_s[1] }, { "KD1", &tune.stage_kd_s[1] }, { "KI1", &tune.stage_ki_s[1] },
-    { "KP2",      &tune.stage_kp_s[2] }, { "KD2", &tune.stage_kd_s[2] }, { "KI2", &tune.stage_ki_s[2] },
-    { "KP3",      &tune.stage_kp_s[3] }, { "KD3", &tune.stage_kd_s[3] }, { "KI3", &tune.stage_ki_s[3] },
-    { "KP4",      &tune.stage_kp_s[4] }, { "KD4", &tune.stage_kd_s[4] }, { "KI4", &tune.stage_ki_s[4] },
-    { "KP5",      &tune.stage_kp_s[5] }, { "KD5", &tune.stage_kd_s[5] }, { "KI5", &tune.stage_ki_s[5] },
+    { "KP0",      &tune_shadow.stage_kp_s[0] }, { "KD0", &tune_shadow.stage_kd_s[0] }, { "KI0", &tune_shadow.stage_ki_s[0] },
+    { "KP1",      &tune_shadow.stage_kp_s[1] }, { "KD1", &tune_shadow.stage_kd_s[1] }, { "KI1", &tune_shadow.stage_ki_s[1] },
+    { "KP2",      &tune_shadow.stage_kp_s[2] }, { "KD2", &tune_shadow.stage_kd_s[2] }, { "KI2", &tune_shadow.stage_ki_s[2] },
+    { "KP3",      &tune_shadow.stage_kp_s[3] }, { "KD3", &tune_shadow.stage_kd_s[3] }, { "KI3", &tune_shadow.stage_ki_s[3] },
+    { "KP4",      &tune_shadow.stage_kp_s[4] }, { "KD4", &tune_shadow.stage_kd_s[4] }, { "KI4", &tune_shadow.stage_ki_s[4] },
+    { "KP5",      &tune_shadow.stage_kp_s[5] }, { "KD5", &tune_shadow.stage_kd_s[5] }, { "KI5", &tune_shadow.stage_ki_s[5] },
 
     /* 弯道每级 Kp / Kd / Ki */
-    { "CKP0",     &tune.stage_kp_c[0] }, { "CKD0", &tune.stage_kd_c[0] }, { "CKI0", &tune.stage_ki_c[0] },
-    { "CKP1",     &tune.stage_kp_c[1] }, { "CKD1", &tune.stage_kd_c[1] }, { "CKI1", &tune.stage_ki_c[1] },
-    { "CKP2",     &tune.stage_kp_c[2] }, { "CKD2", &tune.stage_kd_c[2] }, { "CKI2", &tune.stage_ki_c[2] },
-    { "CKP3",     &tune.stage_kp_c[3] }, { "CKD3", &tune.stage_kd_c[3] }, { "CKI3", &tune.stage_ki_c[3] },
-    { "CKP4",     &tune.stage_kp_c[4] }, { "CKD4", &tune.stage_kd_c[4] }, { "CKI4", &tune.stage_ki_c[4] },
-    { "CKP5",     &tune.stage_kp_c[5] }, { "CKD5", &tune.stage_kd_c[5] }, { "CKI5", &tune.stage_ki_c[5] },
+    { "CKP0",     &tune_shadow.stage_kp_c[0] }, { "CKD0", &tune_shadow.stage_kd_c[0] }, { "CKI0", &tune_shadow.stage_ki_c[0] },
+    { "CKP1",     &tune_shadow.stage_kp_c[1] }, { "CKD1", &tune_shadow.stage_kd_c[1] }, { "CKI1", &tune_shadow.stage_ki_c[1] },
+    { "CKP2",     &tune_shadow.stage_kp_c[2] }, { "CKD2", &tune_shadow.stage_kd_c[2] }, { "CKI2", &tune_shadow.stage_ki_c[2] },
+    { "CKP3",     &tune_shadow.stage_kp_c[3] }, { "CKD3", &tune_shadow.stage_kd_c[3] }, { "CKI3", &tune_shadow.stage_ki_c[3] },
+    { "CKP4",     &tune_shadow.stage_kp_c[4] }, { "CKD4", &tune_shadow.stage_kd_c[4] }, { "CKI4", &tune_shadow.stage_ki_c[4] },
+    { "CKP5",     &tune_shadow.stage_kp_c[5] }, { "CKD5", &tune_shadow.stage_kd_c[5] }, { "CKI5", &tune_shadow.stage_ki_c[5] },
 
     /* 速度档 */
-    { "SSTART",   &tune.spd_start    },
-    { "SS0", &tune.spd_stage_s[0] }, { "SS1", &tune.spd_stage_s[1] },
-    { "SS2", &tune.spd_stage_s[2] }, { "SS3", &tune.spd_stage_s[3] },
-    { "SS4", &tune.spd_stage_s[4] }, { "SS5", &tune.spd_stage_s[5] },
-    { "SC0", &tune.spd_stage_c[0] }, { "SC1", &tune.spd_stage_c[1] },
-    { "SC2", &tune.spd_stage_c[2] }, { "SC3", &tune.spd_stage_c[3] },
-    { "SC4", &tune.spd_stage_c[4] }, { "SC5", &tune.spd_stage_c[5] },
-    { "SISL",     &tune.spd_island   },
-    { "SCROSS",   &tune.spd_cross    },
-    { "SOMEGA",   &tune.spd_omega    },
-    { "SMAX",     &tune.spd_max      },
-    { "SRAMP",    &tune.spd_ramp     },
+    { "SSTART",   &tune_shadow.spd_start    },
+    { "SS0", &tune_shadow.spd_stage_s[0] }, { "SS1", &tune_shadow.spd_stage_s[1] },
+    { "SS2", &tune_shadow.spd_stage_s[2] }, { "SS3", &tune_shadow.spd_stage_s[3] },
+    { "SS4", &tune_shadow.spd_stage_s[4] }, { "SS5", &tune_shadow.spd_stage_s[5] },
+    { "SC0", &tune_shadow.spd_stage_c[0] }, { "SC1", &tune_shadow.spd_stage_c[1] },
+    { "SC2", &tune_shadow.spd_stage_c[2] }, { "SC3", &tune_shadow.spd_stage_c[3] },
+    { "SC4", &tune_shadow.spd_stage_c[4] }, { "SC5", &tune_shadow.spd_stage_c[5] },
+    { "SISL",     &tune_shadow.spd_island   },
+    { "SCROSS",   &tune_shadow.spd_cross    },
+    { "SOMEGA",   &tune_shadow.spd_omega    },
+    { "SMAX",     &tune_shadow.spd_max      },
+    { "SRAMP",    &tune_shadow.spd_ramp     },
     /* 发车段（在线可调） */
-    { "DISTSTART", &tune.dist_start        },
-    { "STTIME",    &tune.start_timeout     },
-    { "AUTOGO",    &tune.start_ignore_hall },
+    { "DISTSTART", &tune_shadow.dist_start        },
+    { "STTIME",    &tune_shadow.start_timeout     },
+    { "AUTOGO",    &tune_shadow.start_ignore_hall },
 
     /* 电感标定：四路各自的原始 ADC 上下限 */
-    { "ADMIN0",    &tune.adc_min[0]        },
-    { "ADMIN1",    &tune.adc_min[1]        },
-    { "ADMIN2",    &tune.adc_min[2]        },
-    { "ADMIN3",    &tune.adc_min[3]        },
-    { "ADMAX0",    &tune.adc_max[0]        },
-    { "ADMAX1",    &tune.adc_max[1]        },
-    { "ADMAX2",    &tune.adc_max[2]        },
-    { "ADMAX3",    &tune.adc_max[3]        },
+    { "ADMIN0",    &tune_shadow.adc_min[0]        },
+    { "ADMIN1",    &tune_shadow.adc_min[1]        },
+    { "ADMIN2",    &tune_shadow.adc_min[2]        },
+    { "ADMIN3",    &tune_shadow.adc_min[3]        },
+    { "ADMAX0",    &tune_shadow.adc_max[0]        },
+    { "ADMAX1",    &tune_shadow.adc_max[1]        },
+    { "ADMAX2",    &tune_shadow.adc_max[2]        },
+    { "ADMAX3",    &tune_shadow.adc_max[3]        },
 
     /* 停车开关与其它 */
-    { "HALLEN",    &tune.hall_en           },
-    { "LOSTEN",    &tune.lost_line_stop    },
-    { "FINMODE",   &tune.finish_mode       },
-    { "SERVOILIM", &tune.servo_i_limit     },
-    { "STALLCUT",  &tune.stall_cut_duty    },
+    { "HALLEN",    &tune_shadow.hall_en           },
+    { "LOSTEN",    &tune_shadow.lost_line_stop    },
+    { "FINMODE",   &tune_shadow.finish_mode       },
+    { "SERVOILIM", &tune_shadow.servo_i_limit     },
+    { "STALLCUT",  &tune_shadow.stall_cut_duty    },
 
     /* 速度环与差速 */
-    { "SKP",      &tune.spd_kp       },
-    { "SKI",      &tune.spd_ki       },
-    { "SKD",      &tune.spd_kd       },
-    { "SILIM",    &tune.spd_i_limit  },
-    { "SLPF",     &tune.spd_lpf_alpha},
-    { "DKP",      &tune.diff_kp      },
-    { "DLIM",     &tune.diff_limit   },
+    { "SKP",      &tune_shadow.spd_kp       },
+    { "SKI",      &tune_shadow.spd_ki       },
+    { "SKD",      &tune_shadow.spd_kd       },
+    { "SILIM",    &tune_shadow.spd_i_limit  },
+    { "SLPF",     &tune_shadow.spd_lpf_alpha},
+    { "SMIN",     &tune_shadow.spd_loop_min },
+    { "DKP",      &tune_shadow.diff_kp      },
+    { "DLIM",     &tune_shadow.diff_limit   },
 
     /* 位置环 */
-    { "PKP",      &tune.pos_kp       },
-    { "PTOL",     &tune.pos_done_tol },
+    { "PKP",      &tune_shadow.pos_kp       },
+    { "PTOL",     &tune_shadow.pos_done_tol },
 
     /* 环岛 */
-    { "ISUM",     &tune.isl_sum_enter  },
-    { "ISSTRONG", &tune.isl_side_strong},
-    { "ISWEAK",   &tune.isl_side_weak  },
-    { "IREV",     &tune.isl_rev_th     },
-    { "IDF",      &tune.isl_dist_fwd   },
-    { "IDE",      &tune.isl_dist_enter },
-    { "IDI",      &tune.isl_dist_in    },
-    { "IDX",      &tune.isl_dist_exit  },
-    { "IDP",      &tune.isl_dist_protect },
-    { "IANG",     &tune.isl_angle_th   },
-    { "IANEN",    &tune.isl_angle_en   },
-    { "IKP",      &tune.isl_kp         },
-    { "IKD",      &tune.isl_kd         },
-    { "IKI",      &tune.isl_ki         },
-    { "ISPE",     &tune.isl_spd_enter  },
-    { "ILEX",     &tune.isl_exit_extra },
+    { "ISUM",     &tune_shadow.isl_sum_enter  },
+    { "ISSTRONG", &tune_shadow.isl_side_strong},
+    { "ISWEAK",   &tune_shadow.isl_side_weak  },
+    { "IREV",     &tune_shadow.isl_rev_th     },
+    { "IDF",      &tune_shadow.isl_dist_fwd   },
+    { "IDE",      &tune_shadow.isl_dist_enter },
+    { "IDI",      &tune_shadow.isl_dist_in    },
+    { "IDX",      &tune_shadow.isl_dist_exit  },
+    { "IDP",      &tune_shadow.isl_dist_protect },
+    { "IANG",     &tune_shadow.isl_angle_th   },
+    { "IANEN",    &tune_shadow.isl_angle_en   },
+    { "IKP",      &tune_shadow.isl_kp         },
+    { "IKD",      &tune_shadow.isl_kd         },
+    { "IKI",      &tune_shadow.isl_ki         },
+    { "ISPE",     &tune_shadow.isl_spd_enter  },
+    { "ILEX",     &tune_shadow.isl_exit_extra },
 
     /* 十字 */
-    { "CTH",      &tune.cross_th         },
-    { "CCH",      &tune.cross_ch_min     },
-    { "CEX",      &tune.cross_exit_th    },
-    { "CEXR",     &tune.cross_exit_rise  },
-    { "CDE",      &tune.cross_enter_dist },
-    { "CDT",      &tune.cross_track_dist },
-    { "CDX",      &tune.cross_exit_dist  },
-    { "XK",       &tune.cross_err_k      },
-    { "XKP",      &tune.cross_kp         },
-    { "XKD",      &tune.cross_kd         },
-    { "XKI",      &tune.cross_ki         },
-    { "XLOCKTH",  &tune.cross_lock_th    },
+    { "CTH",      &tune_shadow.cross_th         },
+    { "CCH",      &tune_shadow.cross_ch_min     },
+    { "CEX",      &tune_shadow.cross_exit_th    },
+    { "CEXR",     &tune_shadow.cross_exit_rise  },
+    { "CDE",      &tune_shadow.cross_enter_dist },
+    { "CDT",      &tune_shadow.cross_track_dist },
+    { "CDX",      &tune_shadow.cross_exit_dist  },
+    { "XK",       &tune_shadow.cross_err_k      },
+    { "XKP",      &tune_shadow.cross_kp         },
+    { "XKD",      &tune_shadow.cross_kd         },
+    { "XKI",      &tune_shadow.cross_ki         },
+    { "XLOCKTH",  &tune_shadow.cross_lock_th    },
 
     /* 元素直接打死（环岛 / 十字各自独立） */
-    { "ISLOCK",   &tune.isl_lock_en     },
-    { "XLLOCK",   &tune.cross_lock_en   },
-    { "ILOCKEX",  &tune.isl_lock_extra  },
-    { "XLOCKEX",  &tune.cross_lock_extra},
+    { "ISLOCK",   &tune_shadow.isl_lock_en     },
+    { "XLLOCK",   &tune_shadow.cross_lock_en   },
+    { "ILOCKEX",  &tune_shadow.isl_lock_extra  },
+    { "XLOCKEX",  &tune_shadow.cross_lock_extra},
 
     /* 差速：打死段固定值（IDIFF/XDIFF），循迹段 Kp*err（ITKP/XTKP 带 T = tracking）
      *   I/X = 环岛/十字，D = 差速 */
-    { "IDIFF",    &tune.isl_lock_diff        },
-    { "IEDIFF",   &tune.isl_enter_diff       },
-    { "IXDIFF",   &tune.isl_exit_diff        },
-    { "XDIFF",    &tune.cross_lock_diff      },
-    { "ITKP",     &tune.isl_diff_kp           },
-    { "ITLIM",    &tune.isl_diff_limit        },
-    { "XTKP",     &tune.cross_diff_kp         },
-    { "XTLIM",    &tune.cross_diff_limit      },
+    { "IDIFF",    &tune_shadow.isl_lock_diff        },
+    { "IEDIFF",   &tune_shadow.isl_enter_diff       },
+    { "IXDIFF",   &tune_shadow.isl_exit_diff        },
+    { "XDIFF",    &tune_shadow.cross_lock_diff      },
+    { "ITKP",     &tune_shadow.isl_diff_kp           },
+    { "ITLIM",    &tune_shadow.isl_diff_limit        },
+    { "XTKP",     &tune_shadow.cross_diff_kp         },
+    { "XTLIM",    &tune_shadow.cross_diff_limit      },
 
     /* Ω 弯 */
-    { "OTH",      &tune.omega_err_th   },
-    { "OWIN",     &tune.omega_win_dist },
-    { "OHOLD",    &tune.omega_hold_dist},
+    { "OTH",      &tune_shadow.omega_err_th   },
+    { "OWIN",     &tune_shadow.omega_win_dist },
+    { "OHOLD",    &tune_shadow.omega_hold_dist},
 
     /* 直道加速 */
 
     /* 停车 */
-    { "LLSUM",    &tune.lost_line_sum  },
-    { "FIN",      &tune.finish_dist    },
-    { "MTICKS",   &tune.max_run_ticks  },
-    { "STSPD",    &tune.stop_turn_speed },
-    { "STT",      &tune.stop_turn_ticks },
-    { "STDIF",    &tune.stop_diff       },
-    { "STBRK",    &tune.stop_brake_duty },
-    { "STBRT",    &tune.stop_brake_ticks},
+    { "LLSUM",    &tune_shadow.lost_line_sum  },
+    { "FIN",      &tune_shadow.finish_dist    },
+    { "MTICKS",   &tune_shadow.max_run_ticks  },
+    { "STSPD",    &tune_shadow.stop_turn_speed },
+    { "STT",      &tune_shadow.stop_turn_ticks },
+    { "STDIF",    &tune_shadow.stop_diff       },
+    { "STBRK",    &tune_shadow.stop_brake_duty },
+    { "STBRT",    &tune_shadow.stop_brake_ticks},
 
     /* 堵转 */
-    { "STALLEN",  &tune.stall_en       },
-    { "STALLD",   &tune.stall_duty_th  },
-    { "STALLV",   &tune.stall_speed_th },
-    { "STALLT",   &tune.stall_ticks    },
+    { "STALLEN",  &tune_shadow.stall_en       },
+    { "STALLD",   &tune_shadow.stall_duty_th  },
+    { "STALLV",   &tune_shadow.stall_speed_th },
+    { "STALLT",   &tune_shadow.stall_ticks    },
 
     /* 去抖 */
-    { "DBCUR",    &tune.db_curve       },
-    { "DBX",      &tune.db_cross       },
-    { "DBXL",     &tune.db_cross_low   },
-    { "DBI",      &tune.db_island      },
-    { "DBS",      &tune.db_straight    },
+    { "DBCUR",    &tune_shadow.db_curve       },
+    { "DBX",      &tune_shadow.db_cross       },
+    { "DBXL",     &tune_shadow.db_cross_low   },
+    { "DBI",      &tune_shadow.db_island      },
+    { "DBS",      &tune_shadow.db_straight    },
+
+    /* 判据门 / 打滑 / 状态保持 */
+    { "JWMS",     &tune_shadow.judge_win_ms   },
+    { "JWCNT",    &tune_shadow.judge_win_cnt  },
+    { "JBAD",     &tune_shadow.judge_bad_max  },
+    { "VCNT",     &tune_shadow.v_mode_cnt     },
+    { "SLIPCNT",  &tune_shadow.slip_cnt       },
+    { "HOLDMS",   &tune_shadow.state_hold_ms  },
 };
 
 #define VOFA_ITEM_COUNT     (sizeof(vofa_items) / sizeof(vofa_items[0]))
@@ -429,7 +439,8 @@ static void handle_cmd(char *s)
     {
         if (str_equal(key, vofa_items[i].name))
         {
-            *(vofa_items[i].addr) = v;                       /* 直接写入，量程由 VOFA 滑块自己限制 */
+            *(vofa_items[i].addr) = v;                       /* 写影子副本，量程由 VOFA 滑块自己限制 */
+            tune_ready = 1;                                  /* 置就绪，等 tick 边界整体切换 */
             VOFA_REPLY("> %s=%.3f\r\n", vofa_items[i].name, v);
             return;
         }
@@ -596,41 +607,25 @@ void vofa_rx_poll(void)
 void vofa_tx_poll(void)
 {
     float f[VOFA_CH_NUM];
+    ctrl_snap_t s;
 
     if (!vofa_scope_on) return;
     if (++tx_div < TUNE_VOFA_DIV) return;
     tx_div = 0;
-    
-    // /* 前 7 路是指导书要求的固定通道，顺序不要改 */
-    // f[0]  = (float)state_flag;              /* 整车状态 */
-    // f[1]  = (float)island_state;            /* 环岛：0=判向中 1~4=左岛(FWD/ENTER/IN/EXIT) 5~8=右岛同序 */
-    // f[2]  = adc_error;                      /* 差比和误差 */
-    // f[3]  = (float)adc_0;                   /* 最左电感 */
-    // f[4]  = (float)adc_1;
-    // f[5]  = (float)adc_2;
-    // f[6]  = (float)adc_3;                   /* 最右电感 */
 
-    // /* 后面 4 路是速度调试通道：目标 vs 实际，用来判断速度环是否正常 */
-    // f[7]  = speed_fb_L;                     /* 左轮实际速度（编码器，脉冲/10ms） */
-    // f[8]  = speed_fb_R;                     /* 右轮实际速度 */
-    // f[9]  = target_L;                       /* 左轮目标速度 */
-    // f[10] = target_R;                       /* 右轮目标速度 */
-    // f[11] = gpio_get_level(HALL_PIN);
-    // f[12] = straight_stage;                 /* 直道电感分级 0~5 */
-    // f[13] = curve_stage;                    /* 弯道电感分级 0~5 */
-    // f[14] = (float)cross_state;             /* 十字内部阶段 0=入十字直行 1=十字循迹 2=出十字直行 */
-    // f[15] = (float)(adc_0 + adc_1 + adc_2 + adc_3);   /* 四路电感和（调十字阈值直接看它） */
-    f[0]=(float)state_flag;
-    f[1]=(float)island_state;
-    f[2]=(float)cross_state;
-    f[3]=(float)straight_stage;
-    f[4]=(float)curve_stage;
-    f[5]=(float)adc_0;
-    f[6]=(float)adc_1;
-    f[7]=(float)adc_2;
-    f[8]=(float)adc_3;
+    ctrl_snap_read(&s);                     /* 读一致快照，避免读到半更新的一组值 */
+
+    f[0]=(float)s.state_flag;
+    f[1]=(float)s.island_state;
+    f[2]=(float)s.cross_state;
+    f[3]=(float)s.straight_stage;
+    f[4]=(float)s.curve_stage;
+    f[5]=s.adc_0;
+    f[6]=s.adc_1;
+    f[7]=s.adc_2;
+    f[8]=s.adc_3;
     f[9]=(float)gpio_get_level(HALL_PIN);
-    f[10]=(float)total_distance;
-    
+    f[10]=s.total_distance;
+
     justfloat_send(f, VOFA_CH_NUM);         /* N 个 float + 帧尾 00 00 80 7F */
 }

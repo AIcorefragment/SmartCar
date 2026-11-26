@@ -79,3 +79,6 @@ desktop.ini
 ~$*
 *.tmp
 *.swp
+
+# 编码转换时产生的 GBK 备份
+*.gbk.bak

@@ -13,11 +13,9 @@
 /*====================================================================================================================
  * 【快速阅读】get_data.c —— 一个周期把「车看到的世界」变成数字
  *
- * 一、一次调用（10ms）做四件事，顺序不能乱
- *     ① get_encoder()           读一次清一次 → 本周脉冲 → 低通成速度 → 累加成里程
- *     ② get_adc()               每路连采 N 次 → 冒泡排序 → 去掉最大最小 → 平均 → 按标定归一化到 1~100
- *     ③ calc_error_and_stage()  差比和算 err → 直道/弯道各自分级 → 丢线标志
- *     ④ get_gyro()              读 IMU660RB 的 Z 轴角速度（环岛积分可选使用）
+ * 一、采样（1ms）与判据（5ms）分开，顺序不能乱
+ *     fast_sample（1ms）：get_adc 连采去极值 -> get_encoder_sample 读清累加 -> push_hist 写环形历史
+ *     judge_data （5ms）：slip_check 打滑钳位 -> settle_motion 结算速度 -> calc_error_and_stage 差比和分级 -> judge_gate 判据门
  *
  * 二、本文件对外产出的变量（其它文件全部读这些）
  *     adc_0~adc_3     四路电感（1~100）
@@ -26,8 +24,10 @@
  *     straight_stage  直道分级 0~5：STRAIGHT/CROSS/ISLAND 循迹、判进弯用
  *     curve_stage     弯道分级 0~5：CURVE 循迹、判出弯用（边界独立，可单独调）
  *     lost_line       1 = 四路全丢线（四路和 < SUMMIN），舵机回正、状态机排除误判用
- *     speed_fb_L/R    滤波后速度（脉冲/10ms）
+ *     speed_fb_L/R    滤波后速度（脉冲/5ms）
  *     total_distance  左右平均累计里程（定距与终点停车用）
+ *     dist_mm         单向累计里程（反转取绝对值，打滑段不计入）
+ *     slip_flag       1 = 本拍判定打滑
  *
  * 三、三个设计取舍（为什么这么写）
  *     1. 编码器"读一次清一次"，读到的天然就是本周增量，不用自己存上一次的值。
@@ -63,11 +63,32 @@ int16 encoder_data_4 = 0;
 float speed_fb_L = 0.0f;
 float speed_fb_R = 0.0f;
 float total_distance = 0.0f;
+float dist_mm = 0.0f;	/* 单向累计里程（反转取绝对值，原始脉冲） */
+uint8 slip_flag = 0;	/* 1 = 本拍判定打滑（打滑段不计入判据） */
 
 /*------------------------------ 内部数据 ------------------------------*/
 static uint16 adc_raw[ADC_CHANNEL_NUMBER][TUNE_ADC_FILTER_N];   /* 连采缓存 */
 static int32  enc_sum_L = 0;                                    /* 左轮累计 */
 static int32  enc_sum_R = 0;                                    /* 右轮累计 */
+
+#define ADC_HIST_LEN    (24)            /* 电感历史深度：24 拍 = 24ms，覆盖 20ms 时间窗 */
+
+static uint16 adc_hist[ADC_CHANNEL_NUMBER][ADC_HIST_LEN];       /* 4 路电感环形历史，1ms 一格 */
+static uint8  bad_hist[ADC_HIST_LEN];                           /* 每拍不合格标志（丢线） */
+static int16  dist_tick[ADC_HIST_LEN];                          /* 每拍编码器脉冲（带符号），里程窗回溯用 */
+static uint8  adc_hist_w = 0;                                   /* 环形写指针：满深度回绕 */
+
+static int32  enc_acc_L = 0;            /* 左轮 5ms 内累加（结算速度用） */
+static int32  enc_acc_R = 0;            /* 右轮 5ms 内累加 */
+static int32  dist_acc  = 0;            /* 5ms 内里程增量（脉冲，左右平均） */
+
+#define JUDGE_FREEZE_MAX_TICKS  (10)            /* 连续冻结 10 拍（50ms）后强制解除；安全门限 */
+static uint8 freeze_cnt = 0;                    /* 连续冻结计数 */
+
+static float  good_adc_error       = 0.0f;   /* 判据门：最近一次合格值（冻结基准） */
+static float  good_adc_error_cross = 0.0f;
+static uint8  good_straight_stage  = 0;
+static uint8  good_curve_stage     = 0;
 
 /*-------------------------------------------------------------------------------------------------------------------
  * 冒泡排序（小数组，N<=16，够用且不占空间）
@@ -120,36 +141,42 @@ void get_data_init(void)
     enc_sum_L = 0;
     enc_sum_R = 0;
     total_distance = 0.0f;
+    dist_mm = 0.0f;
+    slip_flag = 0;
+    enc_acc_L = 0;
+    enc_acc_R = 0;
+    dist_acc = 0;
     adc_error = 0.0f;	/* 上电把误差清零 */
     adc_error_cross = 0.0f;
     straight_stage = 0;	/* 上电从 0 级开始 */
     curve_stage = 0;
     lost_line = 0;
+    freeze_cnt = 0;
 
     encoder_clear_count(ENCODER_3);
     encoder_clear_count(ENCODER_4);
 }
 
 /*-------------------------------------------------------------------------------------------------------------------
- * 读编码器：读一次清一次，读到的天然就是本周增量
+ * 读编码器：读一次清一次，读到的天然就是本周增量（1ms 只累加不结算，5ms 才结算速度）
  *   模块固定：ENCODER_3 = 左轮，ENCODER_4 = 右轮（安装方向相反，取负号统一）
  *-----------------------------------------------------------------------------------------------------------------*/
-static void get_encoder(void)
+static void get_encoder_sample(void)
 {
     encoder_data_3 = encoder_get_count(ENCODER_3);
     encoder_data_4 = -encoder_get_count(ENCODER_4);
     encoder_clear_count(ENCODER_3);
     encoder_clear_count(ENCODER_4);
 
-
     /* 累计里程（用于定距、终点停车） */
     enc_sum_L += encoder_data_3;
     enc_sum_R += encoder_data_4;
     total_distance = 0.5f * ((float)enc_sum_L + (float)enc_sum_R);
 
-    /* 速度一阶低通：alpha 越大越平滑、越迟钝 */
-    speed_fb_L = tune.spd_lpf_alpha * speed_fb_L + (1.0f - tune.spd_lpf_alpha) * (float)encoder_data_3;
-    speed_fb_R = tune.spd_lpf_alpha * speed_fb_R + (1.0f - tune.spd_lpf_alpha) * (float)encoder_data_4;
+    enc_acc_L += encoder_data_3;                        /* 5ms 结算速度用 */
+    enc_acc_R += encoder_data_4;
+    dist_acc  += (encoder_data_3 + encoder_data_4) / 2; /* 里程增量（左右平均） */
+    dist_tick[adc_hist_w] = (int16)(encoder_data_3 + encoder_data_4);   /* 本拍脉冲（带符号），里程窗回溯用 */
 }
 
 /*-------------------------------------------------------------------------------------------------------------------
@@ -268,20 +295,148 @@ static void calc_error_and_stage(void)
 }
 
 /*-------------------------------------------------------------------------------------------------------------------
- * 陀螺仪：只在需要角度积分的场合用到（环岛可选）
+ * 写电感历史：1ms 一格，顺带判本拍是否"不合格"（四路和过低 = 丢线）
  *-----------------------------------------------------------------------------------------------------------------*/
-static void get_gyro(void)
+static void push_hist(void)
 {
-    imu660rb_get_gyro();
+    uint16 s = adc_0 + adc_1 + adc_2 + adc_3;
+
+    adc_hist[0][adc_hist_w] = adc_0;
+    adc_hist[1][adc_hist_w] = adc_1;
+    adc_hist[2][adc_hist_w] = adc_2;
+    adc_hist[3][adc_hist_w] = adc_3;
+    bad_hist[adc_hist_w] = (s < (uint16)tune.sum_min) ? 1 : 0;  /* 四路和过低 = 不合格样本 */
+
+    if (++adc_hist_w >= ADC_HIST_LEN) adc_hist_w = 0;           /* 满深度回绕，不取模 */
 }
 
 /*-------------------------------------------------------------------------------------------------------------------
- * 对外唯一入口：10ms 固定顺序采一遍，后面的状态机/控制都读这里产出的全局量
+ * 打滑钳位：本拍里程增量超阈值 -> 钳位到阈值 + 置 slip_flag，多余里程不计入判据
  *-----------------------------------------------------------------------------------------------------------------*/
-void get_data(void)
+static void slip_check(void)
 {
-    get_encoder();
+    if (slip_enable && ((float)dist_acc > tune.slip_cnt))   /* slip_enable=0 → 未标定，关闭打滑钳位 */
+    {
+        slip_flag = 1;
+        dist_acc = (int32)tune.slip_cnt;                    /* 钳位：打滑段里程丢弃 */
+    }
+    else
+    {
+        slip_flag = 0;
+    }
+}
+
+/*-------------------------------------------------------------------------------------------------------------------
+ * 5ms 结算：速度一阶低通（用 5ms 累加的 enc_acc）+ 单向里程，并清零累加器
+ *-----------------------------------------------------------------------------------------------------------------*/
+static void settle_motion(void)
+{
+    speed_fb_L = tune.spd_lpf_alpha * speed_fb_L + (1.0f - tune.spd_lpf_alpha) * (float)enc_acc_L;
+    speed_fb_R = tune.spd_lpf_alpha * speed_fb_R + (1.0f - tune.spd_lpf_alpha) * (float)enc_acc_R;
+
+    dist_mm += (dist_acc >= 0) ? (float)dist_acc : -(float)dist_acc;   /* 单向累加：反转取绝对值 */
+
+    enc_acc_L = 0;
+    enc_acc_R = 0;
+    dist_acc = 0;
+}
+
+/*-------------------------------------------------------------------------------------------------------------------
+ * 低速/高速判断：当前速度 < V_MODE 走时间窗，否则走里程窗
+ *-----------------------------------------------------------------------------------------------------------------*/
+static uint8 v_below_mode(void)
+{
+    float v = 0.5f * (fabsf(speed_fb_L) + fabsf(speed_fb_R));
+    return (v < (float)v_mode_cnt);     /* v_mode_cnt：脉冲/控制周期；0xFFFF = 永远时间窗 */
+}
+
+/*-------------------------------------------------------------------------------------------------------------------
+ * 判据门：窗口内不合格样本（丢线 + 本拍打滑）≤ BAD_MAX 才放行，否则冻结最近一次合格值
+ *-----------------------------------------------------------------------------------------------------------------*/
+static void judge_gate(void)
+{
+    uint8  i, bad, win;
+    uint8  idx;
+    uint16 acc;
+
+    if (judge_use_dist && !v_below_mode())
+    {
+        /* 里程窗：从最新样本往回累加本拍脉冲，累到阈值即停，期间统计不合格样本 */
+        acc = 0;
+        i = 0;
+        bad = slip_flag;
+        idx = adc_hist_w;
+        while (i < ADC_HIST_LEN && acc < (uint16)tune.judge_win_cnt)
+        {
+            idx = (idx == 0) ? (ADC_HIST_LEN - 1) : (idx - 1);
+            acc += (dist_tick[idx] >= 0) ? (uint16)dist_tick[idx] : (uint16)(-dist_tick[idx]);
+            if (bad_hist[idx]) bad++;
+            i++;
+        }
+    }
+    else
+    {
+        /* 时间窗：固定拍数 */
+        win = (uint8)tune.judge_win_ms;
+        if (win > ADC_HIST_LEN) win = ADC_HIST_LEN;     /* 窗口不能超过环形历史深度 */
+
+        bad = slip_flag;                                /* 本拍打滑先记一个不合格 */
+        idx = adc_hist_w;
+        for (i = 0; i < win; i++)
+        {
+            if (idx == 0) idx = ADC_HIST_LEN;           /* 回绕 */
+            idx--;                                      /* 指向上一拍 */
+            if (bad_hist[idx]) bad++;
+        }
+    }
+
+    if (bad <= (uint8)tune.judge_bad_max)
+    {
+        freeze_cnt = 0;                             /* 窗口合格：清零冻结计数 */
+        good_adc_error       = adc_error;           /* 更新冻结基准 */
+        good_adc_error_cross = adc_error_cross;
+        good_straight_stage  = straight_stage;
+        good_curve_stage     = curve_stage;
+    }
+    else
+    {
+        if (freeze_cnt < JUDGE_FREEZE_MAX_TICKS)
+        {
+            freeze_cnt++;                           /* 连续冻结计数 */
+            adc_error       = good_adc_error;       /* 冻结到最近合格值 */
+            adc_error_cross = good_adc_error_cross;
+            straight_stage  = good_straight_stage;
+            curve_stage     = good_curve_stage;
+        }
+        else
+        {
+            freeze_cnt = 0;                         /* 连续冻结超时：强制解除，重新锁定当前值 */
+            good_adc_error       = adc_error;
+            good_adc_error_cross = adc_error_cross;
+            good_straight_stage  = straight_stage;
+            good_curve_stage     = curve_stage;
+        }
+        /* lost_line 不参与冻结：丢线必须实时 */
+    }
+}
+
+/*-------------------------------------------------------------------------------------------------------------------
+ * 1ms 采样：把车看到的原始量采进来（电感连采去极值 + 编码器读清累加 + 写历史）
+ *-----------------------------------------------------------------------------------------------------------------*/
+void fast_sample(void)
+{
     get_adc();
+    get_encoder_sample();
+    push_hist();
+}
+
+/*-------------------------------------------------------------------------------------------------------------------
+ * 5ms 判据：打滑钳位 -> 结算速度 -> 差比和/分级 -> 判据门 -> 陀螺
+ *-----------------------------------------------------------------------------------------------------------------*/
+void judge_data(void)
+{
+    slip_check();
+    settle_motion();
     calc_error_and_stage();
-    get_gyro();
+    judge_gate();
 }

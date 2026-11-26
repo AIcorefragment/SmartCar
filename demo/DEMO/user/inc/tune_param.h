@@ -1,6 +1,7 @@
-/*====================================================================================================================
+﻿/*====================================================================================================================
  * 文件名称    tune_param.h
  * 文件作用    整车唯一调参总表：出厂初值（宏） + 运行期参数表（tune）
+ * 增益按 CTRL_DIV=5（5ms）整定；改回 10ms 需人工重新整定
  *
  * 分两层，务必理解：
  *   第一层  TUNE_xxx 宏   —— 出厂初值。VOFA 调参调到满意值后，把这里改成对应数值再烧录。
@@ -57,7 +58,7 @@
  *=================================================================================================================*/
 #define TUNE_DEBUG_PRINT            (0)         // 1 = 主循环打印文本；用 VOFA 调参时必须为 0
 #define TUNE_VOFA_ENABLE            (0)         // 1 = 开启 VOFA 波形输出
-#define TUNE_VOFA_DIV               (2)         // 每 N 个控制周期发一帧波形（2 = 50Hz，留足串口带宽）
+#define TUNE_VOFA_DIV               (4)         // 每 N 个控制周期发一帧（4 = 20ms/50Hz；11 通道 48B≈4.2ms/帧@115200，建议调试≤6 通道、比赛≤4 通道）
 /* 无线串口接收方式（指导书要求：用中断 + 逐飞库 fifo）
  *
  *   TUNE_VOFA_USE_IRQ = 1（默认）：走逐飞库自带的 debug 串口中断
@@ -88,7 +89,7 @@
 #define TUNE_ADC_MAX_R1             (3800)
 #define TUNE_ADC_MAX_R2             (3800)
 
-#define TUNE_ADC_FILTER_N           (8)         // 每路连采次数（冒泡后去掉最大最小再平均）
+#define TUNE_ADC_FILTER_N           (4)         // 每路连采次数（冒泡后去掉最大最小再平均；1ms 采样后改小）
 
 /*===================================================================================================================
  * 2. 差比和（决定"车偏离中线多少"）
@@ -124,24 +125,24 @@
 #define TUNE_STAGE_CEDGE3           (75.0f)     // 弯道 C3 上界
 #define TUNE_STAGE_CEDGE4           (80.0f)     // 弯道 C4 上界（超过为 C5）
 
-/* 直道每级舵机 PD：偏得越多打得越狠 */
+/* 直道每级舵机 PD：偏得越多打得越狠（10ms→5ms 后 Kd 已 ×2、Kp 不变） */
 #define TUNE_STAGE_KP0              (0.03f)
-#define TUNE_STAGE_KD0              (0.45f)
+#define TUNE_STAGE_KD0              (0.90f)
 
 #define TUNE_STAGE_KP1              (0.07f)
-#define TUNE_STAGE_KD1              (0.55f)
+#define TUNE_STAGE_KD1              (1.10f)
 
 #define TUNE_STAGE_KP2              (0.08f)
-#define TUNE_STAGE_KD2              (0.65f)
+#define TUNE_STAGE_KD2              (1.30f)
 
 #define TUNE_STAGE_KP3              (0.13f)
-#define TUNE_STAGE_KD3              (0.75f)
+#define TUNE_STAGE_KD3              (1.50f)
 
 #define TUNE_STAGE_KP4              (0.18f)
-#define TUNE_STAGE_KD4              (0.85f)
+#define TUNE_STAGE_KD4              (1.70f)
 
 #define TUNE_STAGE_KP5              (0.19f)
-#define TUNE_STAGE_KD5              (0.85f)
+#define TUNE_STAGE_KD5              (1.70f)
 /* 每级积分增益 Ki：电磁车方向环一般不用积分（默认 0），
    只有需要消除稳态偏置时才给一点点。 */
 #define TUNE_STAGE_KI0              (0.00f)
@@ -151,24 +152,24 @@
 #define TUNE_STAGE_KI4              (0.00f)
 #define TUNE_STAGE_KI5              (0.00f)
 
-/* 弯道每级舵机 PD（默认与直道同值，入弯/出弯手感可单独调） */
+/* 弯道每级舵机 PD（默认与直道同值，入弯/出弯手感可单独调；Kd 已 ×2） */
 #define TUNE_STAGE_CKP0             (0.1f)
-#define TUNE_STAGE_CKD0             (0.55f)
+#define TUNE_STAGE_CKD0             (1.10f)
 
 #define TUNE_STAGE_CKP1             (0.15f)
-#define TUNE_STAGE_CKD1             (0.55f)
+#define TUNE_STAGE_CKD1             (1.10f)
 
 #define TUNE_STAGE_CKP2             (0.15f)
-#define TUNE_STAGE_CKD2             (0.45f)
+#define TUNE_STAGE_CKD2             (0.90f)
 
 #define TUNE_STAGE_CKP3             (0.15f)
-#define TUNE_STAGE_CKD3             (0.35f)
+#define TUNE_STAGE_CKD3             (0.70f)
 
 #define TUNE_STAGE_CKP4             (0.2f)
-#define TUNE_STAGE_CKD4             (0.4f)
+#define TUNE_STAGE_CKD4             (0.80f)
 
 #define TUNE_STAGE_CKP5             (0.25f)
-#define TUNE_STAGE_CKD5             (0.35f)
+#define TUNE_STAGE_CKD5             (0.70f)
 
 #define TUNE_STAGE_CKI0             (0.00f)
 #define TUNE_STAGE_CKI1             (0.00f)
@@ -215,11 +216,12 @@
 /*===================================================================================================================
  * 5. 速度环（增量式 PID）与差速
  *=================================================================================================================*/
-#define TUNE_SPD_KP                 (0.40f)
-#define TUNE_SPD_KI                 (0.06f)
-#define TUNE_SPD_KD                 (0.00f)
+#define TUNE_SPD_KP                 (0.40f)     // Kp 不随 dt 变
+#define TUNE_SPD_KI                 (0.03f)     // 10ms→5ms：Ki ×0.5
+#define TUNE_SPD_KD                 (0.00f)     // Kd ×2（原 0 仍 0）
 #define TUNE_SPD_I_LIMIT            (300.0f)
-#define TUNE_SPD_LPF_ALPHA          (0.40f)     // 速度反馈一阶低通：越大越平滑越迟钝
+#define TUNE_SPD_LPF_ALPHA          (0.632f)    // 10ms→5ms：0.40 -> 0.632（保持同一时间常数）
+#define TUNE_SPD_LOOP_MIN           (0.5f)      // 速度环使能门槛（原始速度，TODO 换算 m/s）
 
 #define TUNE_DIFF_KP                (0.2f)     // 差速辅助：err -> 左右轮速度差
 #define TUNE_DIFF_LIMIT             (70.0f)     // 差速幅值上限（脉冲/10ms）
@@ -260,7 +262,7 @@
  *   ENTER/EXIT 是打死段，直接给机械极限，不走 PID，所以不在这里调。
  *   默认值参照弯道 2 级（CKP2/CKD2），调环时不牵动直道/弯道整表。 */
 #define TUNE_ISL_KP                 (2.0f)
-#define TUNE_ISL_KD                 (0.65f)
+#define TUNE_ISL_KD                 (1.30f)     // 10ms→5ms：Kd ×2
 #define TUNE_ISL_KI                 (0.00f)
 
 #define TUNE_ISL_EXIT_EXTRA         (0.0f)      // 出环打死增量（度）：在 isl_lock_extra 基础上，只作用出环 EXIT 段
@@ -283,7 +285,7 @@
 #define TUNE_CROSS_EXIT_DIST        (3000)       // 出十字：舵机回正直行的里程（脉冲）
 
 #define TUNE_CROSS_KP               (1.0f)     // 十字循迹专用方向增益
-#define TUNE_CROSS_KD               (0.45f)
+#define TUNE_CROSS_KD               (0.90f)     // 10ms→5ms：Kd ×2
 #define TUNE_CROSS_KI               (0.00f)
 #define TUNE_CROSS_LOCK_TH          (10.0f)     // 十字入段结束后判方向的死区（|err| 小于它 -> 方向不明，回正）
 
@@ -382,6 +384,19 @@
 #define TUNE_DB_STRAIGHT            (15)
 
 /*===================================================================================================================
+ * 12.5 判据数据质量门 / 打滑钳位 / 状态最小保持
+ *   判据门：在 1ms 采样环形历史里统计"不合格样本"（丢线/打滑），窗口内超过 BAD_MAX 就冻结最近合格值。
+ *   低速（v < V_MODE_CNT）用时间窗 WIN_MS，高速用里程窗 WIN_CNT（按编码器脉冲回溯）。
+ *   三个 CNT 宏为 0 = 未标定：由 tune_param_init 降级为"永远时间窗 / 关闭打滑钳位"。
+ *=================================================================================================================*/
+#define TUNE_JUDGE_WIN_MS           (20)        // 低速判据时间窗（ms）
+#define TUNE_JUDGE_WIN_CNT          (0)         // 高速判据里程窗阈值（脉冲）；0=未标定→固定时间窗，TODO 作者填
+#define TUNE_JUDGE_BAD_MAX          (1)         // 窗口内允许的不合格样本数
+#define TUNE_V_MODE_CNT             (0)         // 里程/时间判据切换速度（脉冲/控制周期）；0=未标定→永远时间窗，TODO 作者填
+#define TUNE_SLIP_CNT               (0)         // 打滑钳位阈值（每 5ms 允许的最大脉冲增量）；0=未标定→关闭打滑钳位，TODO 作者填
+#define TUNE_STATE_HOLD_MS          (10)        // 状态最小保持（ms）：切状态后至少保持这么久
+
+/*===================================================================================================================
  * 13. 运行期参数表
  *=================================================================================================================*/
 typedef struct
@@ -436,6 +451,7 @@ typedef struct
     float spd_kd;
     float spd_i_limit;
     float spd_lpf_alpha;
+    float spd_loop_min;             /* 速度环使能门槛（原始速度） */
     float diff_kp;
     float diff_limit;
 
@@ -520,11 +536,22 @@ typedef struct
     float db_cross_low;
     float db_island;
     float db_straight;
+
+    /* 判据门 / 打滑 / 状态保持 */
+    float judge_win_ms;             /* 低速判据时间窗（ms） */
+    float judge_win_cnt;            /* 高速判据里程窗阈值（脉冲） */
+    float judge_bad_max;            /* 窗口内允许的不合格样本数 */
+    float v_mode_cnt;               /* 里程/时间判据切换速度（脉冲/控制周期） */
+    float slip_cnt;                 /* 打滑钳位阈值（脉冲/5ms） */
+    float state_hold_ms;            /* 状态最小保持（ms） */
 } tune_param_t;
 
-extern tune_param_t tune;               /* 定义在 main.c */
+extern tune_param_t tune;               /* ISR 读的生效副本，定义在 main.c */
+extern tune_param_t tune_shadow;        /* 主循环写的影子副本，定义在 main.c */
+extern volatile uint8 tune_ready;       /* 1 = 影子已改，待 tick 边界切换 */
 
 void tune_param_init(void);             /* 宏初值 -> 运行期参数表，上电调一次 */
+void tune_commit(void);                 /* tick 边界把影子整体切到生效副本 */
 
 /*===================================================================================================================
  * 14. 编译期保护

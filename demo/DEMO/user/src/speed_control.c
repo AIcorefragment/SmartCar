@@ -15,7 +15,7 @@
 /*====================================================================================================================
  * 【快速阅读】speed_control.c —— 执行层：一个目标速度变成两路 PWM
  *
- * 一、一次调用（10ms）按顺序做五件事
+ * 一、一次调用（当前控制周期 5ms）按顺序做五件事
  *     1) 基础速度斜坡   目标速度每拍最多变 SRAMP，防止阶跃冲击驱动板/打滑
  *     2) 位置环限速     只有 motor_set_distance() 打开时生效：剩余脉冲 x PKP 作为速度上限
  *     3) 差速辅助       循迹段：Kp x adc_error（环岛/十字各一套增益）；
@@ -250,7 +250,7 @@ static float lock_diff_mag(void)
 }
 
 /*-------------------------------------------------------------------------------------------------------------------
- * 10ms 调用一次
+ * 当前控制周期（5ms）调用一次
  *-----------------------------------------------------------------------------------------------------------------*/
 void set_speed_pwm(void)
 {
@@ -360,12 +360,28 @@ void set_speed_pwm(void)
     target_L = cmd_L;
     target_R = cmd_R;
 
-    /* ---- ④ 速度环：增量式 PI ---- */
-    pid_speed_L.error = cmd_L - speed_fb_L;
-    pid_speed_R.error = cmd_R - speed_fb_R;
+    /* ---- ④ 速度环：增量式 PI；低速反馈不可靠，开环直给 ---- */
+    {
+        float v = 0.5f * (fabsf(speed_fb_L) + fabsf(speed_fb_R));
 
-    motor_output(0, PID_CalcInc(&pid_speed_L));
-    motor_output(1, PID_CalcInc(&pid_speed_R));
+        if (v < tune.spd_loop_min)
+        {
+            /* 低速速度环不使能：目标 × Kp 作开环占空比，并把速度环输出同步过去，切闭环不跳变 */
+            pid_speed_L.output = cmd_L * tune.spd_kp;
+            pid_speed_R.output = cmd_R * tune.spd_kp;
+            pid_speed_L.error = cmd_L - speed_fb_L;
+            pid_speed_R.error = cmd_R - speed_fb_R;
+            motor_output(0, pid_speed_L.output);
+            motor_output(1, pid_speed_R.output);
+        }
+        else
+        {
+            pid_speed_L.error = cmd_L - speed_fb_L;
+            pid_speed_R.error = cmd_R - speed_fb_R;
+            motor_output(0, PID_CalcInc(&pid_speed_L));
+            motor_output(1, PID_CalcInc(&pid_speed_R));
+        }
+    }
 
     /* ---- (5) 堵转保护：占空比不小但两轮都不动，持续 N 拍就断电 ---- */
     if (tune.stall_en > 0.5f)

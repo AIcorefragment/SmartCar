@@ -26,6 +26,10 @@ extern uint8 start_flag;
 extern uint8 stop_flag;
 /* Ω 弯降速标志：只降速不占状态 */
 extern uint8 omega_flag;
+/* 环岛区间标志：1 = 进环候选~出环，主循环据此读 IMU（步骤 5 用） */
+extern uint8 gyro_active;
+/* 主循环每读一帧新 IMU 就 +1，ISR 据此判断是否积分（避免重复积分） */
+extern volatile uint32 imu_seq;
 
 /* 环岛：方向 + 内部阶段都由这一个变量承载（枚举定义见 my_common.h），调试时直接看它 */
 extern island_state_t island_state;

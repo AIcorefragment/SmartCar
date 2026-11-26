@@ -79,6 +79,7 @@ uint8 state_flag = START_RUN;	/* 上电默认停在发车段 */
 uint8 start_flag = 0;
 uint8 stop_flag  = 0;
 uint8 omega_flag = 0;	/* Ω 弯减速标志，只降速不占状态 */
+uint8 gyro_active = 0;	/* 1 = 进环候选~出环，主循环据此读 IMU（步骤 5 用） */
 
 island_state_t island_state = ISLAND_APPROACH;	/* 环岛：方向 + 内部阶段都在这一个变量里 */
 cross_state_t cross_state = CROSS_ENTER;	/* 十字：内部阶段（入十字直行 / 十字循迹 / 出十字直行） */
@@ -86,6 +87,17 @@ cross_state_t cross_state = CROSS_ENTER;	/* 十字：内部阶段（入十字直
 /*------------------------------ 内部状态 ------------------------------*/
 static uint16 tick_cnt = 0;             /* 运行拍数（超时兜底） */
 static uint16 start_wait = 0;           /* 发车：0 = 还没武装定距，之后每拍 +1 兼作超时计数 */
+
+static uint16 last_switch_tick = 0;     /* 上次切状态的拍号（状态最小保持用） */
+
+/*-------------------------------------------------------------------------------------------------------------------
+ * 状态最小保持是否已过：切状态后至少保持 state_hold_ms（10ms）才允许再切
+ *-----------------------------------------------------------------------------------------------------------------*/
+static uint8 state_hold_ok(void)
+{
+    uint16 hold = (uint16)(tune.state_hold_ms / (float)CTRL_MS);   /* ms -> 拍（CTRL_MS ms/拍） */
+    return ((tick_cnt - last_switch_tick) >= hold);
+}
 
 /* 去抖计数：各状态只操作自己的计数器，互不借用 */
 static uint16 db_curve = 0;      /* 直道：判弯道进入 */
@@ -98,6 +110,7 @@ static uint16 db_isl_dir = 0;    /* 环岛：判入环方向 */
 
 static uint8  isl_armed = 0;            /* 环岛：当前内部阶段是否已武装定距 */
 static float  angle_integral = 0.0f;    /* 环岛角度积分（可选） */
+static uint32 imu_seq_seen = 0;         /* 已积分过的 IMU 序号（避免重复积分） */
 
 static uint8  crs_armed = 0;            /* 十字：当前内部阶段是否已武装定距 */
 static uint8  crs_exit_armed = 0;       /* 十字：出十字判据是否已武装（和值先回落到过 CEX 以下） */
@@ -171,6 +184,8 @@ static void reset_debounce(void)
 static void enter_state(uint8 next)
 {
     state_flag = next;	/* 全车唯一改 state_flag 的地方 */
+    last_switch_tick = tick_cnt;                /* 记录切状态拍号（最小保持） */
+    gyro_active = (ISLAND == next) ? 1 : 0;     /* 进环~出环区间读 IMU 的门控 */
     reset_debounce();
 
     /* 进入新状态时把方向环、速度环的历史清掉，避免带着上一个元素的积分冲出去 */
@@ -215,6 +230,7 @@ static void enter_state(uint8 next)
             island_state = ISLAND_APPROACH;
             isl_armed = 0;
             angle_integral = 0.0f;
+            imu_seq_seen = imu_seq;         /* 进环重置：等下一帧新 IMU 才积分 */
             motor_position_off();
             break;
 
@@ -278,8 +294,11 @@ static uint8 straight_detect_element(void)
     {
         if (++db_island >= (uint16)tune.db_island)
         {
-            enter_state(ISLAND);
-            return 1;	/* 已切到环岛，本拍不再继续判 */
+            if (state_hold_ok())
+            {
+                enter_state(ISLAND);
+                return 1;	/* 已切到环岛，本拍不再继续判 */
+            }
         }
     }
     else
@@ -291,8 +310,11 @@ static uint8 straight_detect_element(void)
     {
         if (++db_cross >= (uint16)tune.db_cross)
         {
-            enter_state(CROSS);
-            return 1;	/* 已切到十字，本拍不再继续判其它元素 */
+            if (state_hold_ok())
+            {
+                enter_state(CROSS);
+                return 1;	/* 已切到十字，本拍不再继续判其它元素 */
+            }
         }
     }
     else
@@ -393,7 +415,7 @@ static void straight_run_handle(void)
     {
         if (++db_curve >= (uint16)tune.db_curve)
         {
-            enter_state(CURVE_RUN);
+            if (state_hold_ok()) enter_state(CURVE_RUN);
         }
     }
     else
@@ -420,7 +442,7 @@ static void curve_run_handle(void)
     {
         if (++db_curve_exit >= (uint16)tune.db_straight)
         {
-            enter_state(STRAIGHT_RUN);
+            if (state_hold_ok()) enter_state(STRAIGHT_RUN);
         }
     }
     else
@@ -550,7 +572,7 @@ static void cross_handle(void)
                 motor_set_diff_enable(0);
                 motor_set_diff_state(0);	/* 旧策略：出十字关差速 */
             }
-            if (crs_dist_run(tune.cross_exit_dist))
+            if (crs_dist_run(tune.cross_exit_dist) && state_hold_ok())
             {
                 enter_state(STRAIGHT_RUN);
             }
@@ -675,7 +697,11 @@ static void island_handle(void)
             }
             else if (tune.isl_angle_en > 0.5f)
             {
-                angle_integral += fabsf((float)imu660rb_gyro_z);
+                if (imu_seq != imu_seq_seen)            /* 主循环读到新一帧 IMU 才积分，避免重复 */
+                {
+                    imu_seq_seen = imu_seq;
+                    angle_integral += fabsf((float)imu660rb_gyro_z);
+                }
                 if (angle_integral > tune.isl_angle_th)
                 {
                     island_state = (island_state_t)((uint8)island_state + 1);
@@ -696,7 +722,7 @@ static void island_handle(void)
                 motor_set_diff_enable(0);	/* 旧策略：出环关差速 */
                 motor_set_diff_state(1);
             }
-            if (isl_dist_run(tune.isl_dist_exit))
+            if (isl_dist_run(tune.isl_dist_exit) && state_hold_ok())
             {
                 enter_state(STRAIGHT_PROTECT);
             }
@@ -719,7 +745,7 @@ static void straight_protect_handle(void)
         motor_set_distance((int32)tune.isl_dist_protect);
     }
 
-    if (motor_distance_done())
+    if (motor_distance_done() && state_hold_ok())
     {
         enter_state(STRAIGHT_RUN);
     }

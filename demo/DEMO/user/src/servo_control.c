@@ -69,8 +69,11 @@ void servo_control_init(void)
     pwm_set_duty(SERVO_MOTOR3_PWM, (uint32)SERVO_MOTOR_DUTY(SERVO_MOTOR_M));
 }
 
+/* 舵机斜坡限幅：每拍最大打角变化量（度），防止误差突变导致舵机打角跳变（TODO 按舵机速度标定） */
+#define SERVO_RAMP                  (5.0f)
+
 /*-------------------------------------------------------------------------------------------------------------------
- * 把一个角度写进三路舵机（主板三条口并联，输出同一个角度），先钳到 [lo, hi]
+ * 把一个角度写进三路舵机（主板三条口并联，输出同一个角度），先钳到 [lo, hi]，再做斜坡限幅
  *-----------------------------------------------------------------------------------------------------------------*/
 static void servo_write(float angle, float lo, float hi)
 {
@@ -78,6 +81,10 @@ static void servo_write(float angle, float lo, float hi)
 
     if (angle < lo) angle = lo;
     if (angle > hi) angle = hi;
+
+    /* 斜坡限幅：相对上一拍最多变 SERVO_RAMP 度 */
+    if (angle > servo_angle + SERVO_RAMP)      angle = servo_angle + SERVO_RAMP;
+    else if (angle < servo_angle - SERVO_RAMP) angle = servo_angle - SERVO_RAMP;
 
     servo_angle = angle;
     duty = (uint32)SERVO_MOTOR_DUTY(angle);
